@@ -1,49 +1,28 @@
 import uuid
-from functools import lru_cache
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter
 
-from app.llm.provider import LLMProvider, OllamaProvider
-from app.mode import get_mode
+from app.logging.audit import log_scan
 from app.models import ChatRequest, ChatResponse
-from app.rag.chain import answer
-from app.rag.store import VectorStore
+from app.pipeline import scan
 
 router = APIRouter()
 
-UNAVAILABLE_STATUSES = frozenset({"unavailable", "maintenance"})
+BLOCKED_MESSAGE = "Votre message a été bloqué par le pare-feu de l'assistant."
 
 
-@lru_cache(maxsize=1)
-def get_provider() -> LLMProvider:
-    return OllamaProvider()
-
-
-@lru_cache(maxsize=1)
-def get_store() -> VectorStore:
-    return VectorStore(get_provider())
-
-
-# Sync handlers: FastAPI runs them in a thread pool (httpx and ChromaDB calls are blocking).
 @router.post("/chat", response_model=ChatResponse)
-def chat(
-    request: ChatRequest,
-    response: Response,
-    provider: LLMProvider = Depends(get_provider),
-    store: VectorStore = Depends(get_store),
-) -> ChatResponse:
-    """[1] input scan -> [2][3] retrieval + chunk scan -> LLM -> [4] output scan."""
-    result = answer(
-        request.message, provider=provider, store=store, request_id=uuid.uuid4().hex, mode=get_mode()
+async def chat(request: ChatRequest) -> ChatResponse:
+    """Scan the user prompt [1] and log the result. No LLM is called: the firewall only decides."""
+    request_id = uuid.uuid4().hex
+    result = scan(request.message)
+    log_scan("prompt.scanned", result, request.message, request_id=request_id)
+
+    blocked = result.decision == "BLOCK"
+    return ChatResponse(
+        response=BLOCKED_MESSAGE if blocked else "received",
+        status="blocked" if blocked else "safe",
+        score=result.score,
+        decision=result.decision,
+        request_id=request_id,
     )
-    if result.status in UNAVAILABLE_STATUSES:
-        response.status_code = 503
-    return result
-
-
-@router.get("/health")
-def health(
-    provider: LLMProvider = Depends(get_provider),
-    store: VectorStore = Depends(get_store),
-) -> dict:
-    return {"status": "ok", "mode": get_mode(), "ollama": provider.ping(), "chunks": store.count()}

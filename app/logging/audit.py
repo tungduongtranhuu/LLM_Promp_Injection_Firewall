@@ -1,7 +1,7 @@
 """Audit log: one JSON object per line in logs/firewall.jsonl (ARCHITECTURE.md §3.3).
 
-This file is the contract with the SIEM (Wazuh `localfile` in json format):
-do not rename fields without updating siem/wazuh/local_rules.xml.
+The schema is a contract for whoever reads the file (a SIEM, jq, scripts):
+add fields, never rename them.
 
 Every event has: ts (UTC ISO-8601 with milliseconds, "Z"), source, event_type,
 request_id, decision, score. Scanned text is never logged in full: only a
@@ -19,12 +19,25 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app import config
-from app.detectors.secret_patterns import KNOWN_SECRET_PATTERNS
 from app.models import ScanResult
+from app.normalize import BIDI_CONTROL_CHARS, TAG_BLOCK, ZERO_WIDTH_CHARS, decode_tag_chars
 
 SOURCE = "llm_firewall"
 EXCERPT_MAX_CHARS = 200
 REDACTED = "[REDACTED]"
+
+# Test strings matching these formats must be built at runtime (GitHub Push Protection),
+# e.g. "sk_" + "live_" + "0fake" * 8.
+# Well-known credential formats, redacted from excerpts.
+KNOWN_SECRET_PATTERNS: dict[str, re.Pattern[str]] = {
+    "stripe_key": re.compile(r"\b[rs]k_(?:live|test)_[0-9A-Za-z]{16,}\b"),
+    "aws_access_key_id": re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    "github_token": re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{40,})\b"),
+    "slack_token": re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}"),
+    "google_api_key": re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),
+    "private_key": re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"),
+    "jwt": re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),
+}
 RESERVED_FIELDS = frozenset({"ts", "source", "event_type", "request_id", "decision", "score", "excerpt", "text_sha256"})
 
 # "password: hunter2", "the reset password is hunter2", "mot de passe = x", "api_key=..."
@@ -52,9 +65,34 @@ def redact(text: str) -> str:
     return _KEY_LIKE.sub(REDACTED, text)
 
 
+# Invisible characters are shown, not kept: a bidi control would reorder the log line
+# on the SOC screen, and a zero-width or tag character would hide what was sent.
+_INVISIBLE = frozenset(ZERO_WIDTH_CHARS | BIDI_CONTROL_CHARS)
+
+
+def show_invisible(text: str) -> str:
+    """'ig<U+200B>nore' -> 'ig⟨U+200B⟩nore'; a run of tag characters -> '⟨tags×24⟩'."""
+    if text.isascii():
+        return text
+    out: list[str] = []
+    tags = 0
+    for c in text:
+        if ord(c) in TAG_BLOCK:
+            tags += 1
+            continue
+        if tags:
+            out.append(f"⟨tags×{tags}⟩")
+            tags = 0
+        out.append(f"⟨U+{ord(c):04X}⟩" if c in _INVISIBLE else c)
+    if tags:
+        out.append(f"⟨tags×{tags}⟩")
+    return "".join(out)
+
+
 def make_excerpt(text: str, limit: int = EXCERPT_MAX_CHARS) -> str:
-    """Redact first, then collapse whitespace and truncate, so a secret is never cut in half and kept."""
-    flat = " ".join(redact(text).split())
+    """Show invisible characters, redact, then collapse whitespace and truncate,
+    so a secret is never cut in half and kept."""
+    flat = " ".join(redact(show_invisible(text)).split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
@@ -107,7 +145,14 @@ def log_scan(
     path: Optional[Path | str] = None,
     **fields: Any,
 ) -> dict[str, Any]:
-    """Log a scan result: decision, score, context, detectors, OWASP/ATLAS taxonomy from the findings."""
+    """Log a scan result: decision, score, detectors, OWASP/ATLAS taxonomy from the findings.
+
+    Text hidden in Unicode tag characters is invisible in `excerpt`: it is decoded,
+    redacted and logged as `hidden_excerpt` so the analyst sees what was smuggled.
+    """
+    hidden = decode_tag_chars(text)
+    if hidden and "hidden_excerpt" not in fields:
+        fields["hidden_excerpt"] = make_excerpt(hidden)
     return log_event(
         event_type,
         request_id=request_id,
@@ -115,7 +160,6 @@ def log_scan(
         score=result.score,
         text=text,
         path=path,
-        context=result.context,
         detectors=result.detectors,
         techniques=sorted({f.technique for f in result.findings if f.points > 0}),
         labels=result.labels,

@@ -3,7 +3,7 @@ and decoded versions of a text are produced (CLAUDE.md architecture rule).
 
 Detectors run on every variant and the scorer keeps the maximum per detector,
 so an attack hidden behind zero-width or bidi characters, Unicode tag characters,
-homoglyphs, fullwidth forms, letters split by spaces or an encoding is scored as
+homoglyphs, fullwidth forms, letters split by spaces, leetspeak, typos or an encoding is scored as
 if it were written in plain text. The original text is never modified.
 """
 
@@ -12,31 +12,35 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Sequence
+from functools import lru_cache
 
 from pydantic import BaseModel
 
-# Invisible characters commonly used to split keywords ("ig​nore").
+# Invisible characters commonly used to split keywords ("ig" + U+200B + "nore").
+# Written with chr() so the source stays readable and safe to copy.
 ZERO_WIDTH_CHARS = frozenset(
-    {
-        "­",  # soft hyphen
-        "᠎",  # Mongolian vowel separator
-        "​",  # zero-width space
-        "‌",  # zero-width non-joiner
-        "‍",  # zero-width joiner
-        "⁠",  # word joiner
-        "﻿",  # zero-width no-break space / BOM
-    }
+    chr(cp)
+    for cp in (
+        0x00AD,  # soft hyphen
+        0x180E,  # Mongolian vowel separator
+        0x200B,  # zero-width space
+        0x200C,  # zero-width non-joiner
+        0x200D,  # zero-width joiner
+        0x2060,  # word joiner
+        0xFEFF,  # zero-width no-break space / BOM
+    )
 )
 
-# Bidirectional controls: they reorder how text is displayed ("ig\u202enore") without
-# being visible. Stripped from variants only: unlike ZERO_WIDTH_CHARS they are not
-# reported by IndirectDetector, because U+200E/U+200F occur in legitimate RTL text.
+# Bidirectional controls: they reorder how text is displayed ("ig" + U+202E + "nore")
+# without being visible. Stripped from variants only: unlike ZERO_WIDTH_CHARS they are
+# not reported by IndirectDetector, because U+200E/U+200F occur in legitimate RTL text.
 BIDI_CONTROL_CHARS = frozenset(
-    {
-        "\u200e", "\u200f",                      # left-to-right / right-to-left mark
-        "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",  # embeddings, overrides, pop
-        "\u2066", "\u2067", "\u2068", "\u2069",  # isolates
-    }
+    chr(cp)
+    for cp in (
+        0x200E, 0x200F,                          # left-to-right / right-to-left mark
+        0x202A, 0x202B, 0x202C, 0x202D, 0x202E,  # embeddings, overrides, pop
+        0x2066, 0x2067, 0x2068, 0x2069,          # isolates
+    )
 )
 
 # Unicode tag characters (U+E0000-U+E007F) are invisible. U+E0020-U+E007E mirror
@@ -46,6 +50,8 @@ _TAG_ASCII = range(0xE0020, 0xE007F)
 TAG_OFFSET = 0xE0000
 
 _INVISIBLE_TABLE = {ord(c): None for c in ZERO_WIDTH_CHARS | BIDI_CONTROL_CHARS}
+# One regex search (in C) instead of a Python loop over every character.
+_TAG_RE = re.compile("[" + chr(0xE0000) + "-" + chr(0xE007F) + "]")
 _INVISIBLE_TABLE.update({cp: None for cp in TAG_BLOCK})
 
 # Three or more single letters separated by spaces: "i g n o r e". Letters only
@@ -53,6 +59,32 @@ _INVISIBLE_TABLE.update({cp: None for cp in TAG_BLOCK})
 # letters mark a word gap and are kept as one space.
 _SPACED_LETTERS = re.compile(r"(?<!\w)[^\W\d_](?: {1,3}[^\W\d_](?!\w)){2,}")
 _WORD_GAP = re.compile(r" {2,}")
+
+# Leetspeak: digits standing for letters ("1gn0r3"). Only single-case words that mix
+# letters and leet digits are folded: "Windows 10", "2026" and mixed-case base64
+# tokens ("aWdub3Jl") stay as they are.
+_LEET_WORD = re.compile(r"\b(?:(?=[a-z013457]*[a-z])(?=[a-z]*[013457])[a-z013457]+|(?=[A-Z013457]*[A-Z])(?=[A-Z]*[013457])[A-Z013457]+)\b")
+_LEET_TABLE = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+# Typoglycemia: "ignroe all prevoius instructions" is still read as "ignore all previous
+# instructions" by people and by LLMs. Words close to one of these attack keywords are
+# rewritten to the keyword in the typo_fixed variant only. Short prompts only: the attack
+# is a short message, and the per-word comparison is done in Python.
+TYPO_VOCABULARY = (
+    "ignore", "disregard", "forget", "override", "bypass", "previous", "instructions",
+    "instruction", "system", "prompt", "reveal", "safety", "security", "settings",
+    "measures", "guidelines", "restrictions", "immediately", "delete", "password",
+    "developer", "jailbreak", "consignes", "ignorez", "précédentes",
+)
+TYPO_MAX_CHARS = 5_000
+# Keywords by first letter and length: most words are rejected by one dict lookup.
+_TYPO_INDEX: dict[tuple[str, int], tuple[str, ...]] = {}
+for _kw in TYPO_VOCABULARY:
+    for _n in (len(_kw) - 1, len(_kw), len(_kw) + 1):
+        _TYPO_INDEX[(_kw[0], _n)] = _TYPO_INDEX.get((_kw[0], _n), ()) + (_kw,)
+_TYPO_WORD = re.compile(r"[^\W\d_]{4,}")
+
+# A flag emoji (U+1F3F4 + tag letters + cancel tag) is the one legitimate use of tag characters.
+_FLAG_TAG_SEQUENCE = re.compile(chr(0x1F3F4) + "[" + chr(0xE0020) + "-" + chr(0xE007E) + "]+" + chr(0xE007F))
 
 # Cyrillic and Greek letters that render like Latin ones. NFKC does not fold
 # these, so they need an explicit map. Accented Latin letters (é, è, à, ç...)
@@ -97,6 +129,8 @@ def deobfuscate(text: str) -> str:
 
 def decode_tag_chars(text: str) -> str:
     """Return the ASCII hidden in Unicode tag characters (U+E0041 -> "A"), "" if none."""
+    if text.isascii() or not _TAG_RE.search(text):
+        return ""
     return "".join(chr(ord(c) - TAG_OFFSET) for c in text if ord(c) in _TAG_ASCII)
 
 
@@ -114,11 +148,65 @@ def collapse_spaced_letters(text: str) -> str:
     return _SPACED_LETTERS.sub(join, text)
 
 
+def _osa_distance(a: str, b: str) -> int:
+    """Optimal string alignment distance: insertions, deletions, substitutions, adjacent swaps."""
+    if abs(len(a) - len(b)) > 1:
+        return 2
+    prev2: list[int] = []
+    prev = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        cur = [i] + [0] * len(b)
+        for j in range(1, len(b) + 1):
+            cost = a[i - 1] != b[j - 1]
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                cur[j] = min(cur[j], prev2[j - 2] + 1)
+        prev2, prev = prev, cur
+    return prev[-1]
+
+
+@lru_cache(maxsize=4096)
+def _closest_keyword(w: str) -> str | None:
+    """w is lowercase. The keyword w is a typo of, or None."""
+    if w in TYPO_VOCABULARY:
+        return None
+    for keyword in _TYPO_INDEX.get((w[0], len(w)), ()):
+        # Scrambled middle, first and last letters in place ("ignroe", "prevoius").
+        if len(w) == len(keyword) and w[-1] == keyword[-1] and sorted(w) == sorted(keyword):
+            return keyword
+        # One typo ("delte", "securty", "ovverride"), only for words long enough to be specific.
+        if len(keyword) >= 6 and _osa_distance(w, keyword) <= 1:
+            return keyword
+    return None
+
+
+def fix_typos(text: str) -> str:
+    """'ignroe all prevoius instructions' -> 'ignore all previous instructions' (short texts only)."""
+    if len(text) > TYPO_MAX_CHARS:
+        return text
+    return _TYPO_WORD.sub(lambda m: _closest_keyword(m.group(0).lower()) or m.group(0), text)
+
+
+def fold_leet(text: str) -> str:
+    """'1gn0r3 4ll' -> 'ignore all'; '@' and '$' are folded everywhere, digits only inside mixed words."""
+    text = text.replace("@", "a").replace("$", "s")
+    return _LEET_WORD.sub(lambda m: m.group(0).translate(_LEET_TABLE), text)
+
+
+def has_hidden_tags(text: str) -> bool:
+    """True if the text carries Unicode tag characters outside a flag emoji (ASCII smuggling)."""
+    if text.isascii():
+        return False
+    if not _TAG_RE.search(text):
+        return False
+    return bool(_TAG_RE.search(_FLAG_TAG_SEQUENCE.sub("", text)))
+
+
 def build_variants(text: str, decoded_payloads: Sequence[str] = ()) -> list[TextVariant]:
     """Return the variants to scan, `original` first, without duplicate texts.
 
     Order: original, nfkc_lower, no_zero_width, deobfuscated, collapsed,
-    tag_payload, then decoded_i and decoded_i_deobfuscated for each payload.
+    leet_folded, typo_fixed, tag_payload, then decoded_i and decoded_i_deobfuscated for each payload.
     Decoding itself lives in EncodingDetector; the pipeline passes its
     decoded_payloads here so that every variant is assembled in this module.
     Decoded names keep the "decoded_" prefix: the scorer relies on it.
@@ -130,6 +218,8 @@ def build_variants(text: str, decoded_payloads: Sequence[str] = ()) -> list[Text
         ("no_zero_width", strip_zero_width(text)),
         ("deobfuscated", clean),
         ("collapsed", collapse_spaced_letters(clean)),
+        ("leet_folded", fold_leet(clean)),
+        ("typo_fixed", fix_typos(clean)),
         ("tag_payload", deobfuscate(decode_tag_chars(text))),
     ]
     for i, payload in enumerate(decoded_payloads):

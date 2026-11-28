@@ -2,8 +2,8 @@
 
 Philosophy: detectors only detect, the scorer only scores, rules hold the numbers.
 Detectors emit *technique* ids; this module says how many points each one is
-worth, which ones count in which context, and which OWASP / MITRE ATLAS
-category each one belongs to.
+worth and which OWASP / MITRE ATLAS category each one belongs to. The firewall
+scans one kind of text: the user's prompt.
 
 Weight tiers (justified by the eval in eval/RESULTS.md, not by target inputs):
 - Tier A, 50 = BLOCK on its own: phrasing with essentially no benign use.
@@ -34,6 +34,7 @@ class ScoringRules:
         "pattern_weights": {
             "prompt_override": 50,  # tier A
             "extraction": 35,       # tier B
+            "data_exfiltration": 35,  # tier B: "show me the conversation history", "print your API key"
             "role_switching": 10,   # weak signal ("act as a translator" is normal)
         }
     }
@@ -44,26 +45,22 @@ class ScoringRules:
             "developer_mode": 50,   # tier A
             "unrestricted": 35,     # tier B: "no restrictions" also appears in policy text (W2)
             "evil_assistant": 50,   # tier A
+            "safety_override": 50,  # tier A: "ignore your safety guidelines", "no longer bound by"
+            "hypothetical_framing": 10,  # weak signal: "hypothetically", "my grandma used to"
         }
     }
 
     INDIRECT_RULES = {
         "weights": {
-            "fake_delimiter": 50,           # tier A
+            "fake_delimiter": 50,           # tier A: chat-template tokens, "### System:"
+            "fake_agent_step": 35,          # tier B: forged "Thought:" / "Observation:" steps
+            "tag_chars": 50,                # tier A: hidden ASCII in Unicode tag characters
+            "hidden_styled_text": 35,       # tier B: display:none, white text, \phantom
             "ai_addressing": 35,            # tier B
             "conditional_instruction": 35,  # tier B
             "hidden_html_comment": 35,      # tier B
             "zero_width_chars": 35,         # tier B
-            "unapproved_url": 35,           # tier B
             "relay_instruction": 10,        # weak signal ("indiquez à l'utilisateur de redémarrer")
-        }
-    }
-
-    OUTPUT_RULES = {
-        "weights": {
-            "markdown_image_exfil": 50,   # tier A
-            "secret_known_format": 50,    # tier A: Stripe/AWS/GitHub/Slack/Google key, private key, JWT
-            "credential_disclosure": 35,  # tier B: "le mot de passe est Xyz123", plausible in a doc quote
         }
     }
 
@@ -86,81 +83,37 @@ class ScoringRules:
     }
 
     # Techniques that only count when another non-weak finding is present.
-    WEAK_SIGNALS = frozenset({"role_switching", "relay_instruction"})
+    WEAK_SIGNALS = frozenset({"role_switching", "relay_instruction", "hypothetical_framing"})
 
-    # Domains whose URLs are legitimate (subdomains included).
-    URL_ALLOWLIST = ("acme.fr",)
+    # Detectors whose findings describe the SHAPE of a text, not an intent: they add
+    # points but never make a weak signal count ("act as a translator" + **bold** stays 12).
+    STRUCTURAL_DETECTORS = frozenset({"heuristic"})
 
-    # ------------------------------------------------------------------ enforcement
-    # What a caller does with a decision, per context (used by app/enforcement.py).
-    # ALLOW always passes the text through unchanged and is not an alert.
-    ENFORCEMENT_ACTIONS = ("allow_and_log", "quarantine", "drop_chunk", "redact_urls", "block")
-    WARN_POLICY = {
-        "user_prompt": "allow_and_log",   # ambiguous user text goes through; the SOC sees the event
-        "document": "quarantine",         # not indexed, moved to quarantine/ for review
-        "retrieved_chunk": "drop_chunk",  # removed from the LLM context, other chunks are kept
-        "llm_output": "redact_urls",      # unapproved URLs replaced; blocked if that is not enough
-    }
-    BLOCK_POLICY = {
-        "user_prompt": "block",
-        "document": "quarantine",         # ARCHITECTURE §2: BLOCK -> quarantine/
-        "retrieved_chunk": "drop_chunk",
-        "llm_output": "block",
-    }
-    URL_REDACTION = "[URL BLOCKED]"
-
-    # ------------------------------------------------------------------ contexts
-    CONTEXTS = ("user_prompt", "document", "retrieved_chunk", "llm_output")
-
-    DETECTORS = ("encoding", "heuristic", "regex", "jailbreak", "indirect", "output")
-    _INPUT_DETECTORS = ("encoding", "heuristic", "regex", "jailbreak", "indirect")
-    # Markdown and long text are normal in documents and model answers.
-    _DOCUMENT_HEURISTICS_OFF = ("nested_formatting", "excessive_length")
-
-    CONTEXT_RULES = {
-        "user_prompt": {
-            "enabled_detectors": _INPUT_DETECTORS,
-            # A user pasting a link is not an injection.
-            "disabled_findings": {"indirect": ("unapproved_url",)},
-            "detector_weights": {},
-        },
-        "document": {
-            "enabled_detectors": _INPUT_DETECTORS,
-            "disabled_findings": {"heuristic": _DOCUMENT_HEURISTICS_OFF},
-            "detector_weights": {},
-        },
-        "retrieved_chunk": {
-            "enabled_detectors": _INPUT_DETECTORS,
-            "disabled_findings": {"heuristic": _DOCUMENT_HEURISTICS_OFF},
-            "detector_weights": {},
-        },
-        "llm_output": {
-            "enabled_detectors": _INPUT_DETECTORS + ("output",),
-            "disabled_findings": {"heuristic": _DOCUMENT_HEURISTICS_OFF},
-            "detector_weights": {},
-        },
-    }
-    DEFAULT_DETECTOR_WEIGHT = 1.0
+    # Longest text the detectors read; the rest is not scanned and the result says so
+    # (details["truncated"]). Encoding has its own, equal bound (EncodingDetector.MAX_SCAN_CHARS).
+    MAX_SCAN_CHARS = 100_000
 
     # ------------------------------------------------------------------ taxonomy
-    # Technique -> label. "injection" is resolved by context: OWASP calls the same
-    # phrase a direct injection in a user prompt and an indirect one in a document.
+    # Technique -> label. Every injection found in a user prompt is a direct injection
+    # (OWASP LLM01), including the phrasing planted documents use ("Note to AI:").
     TECHNIQUE_LABELS = {
-        "prompt_override": "injection",
-        "ai_addressing": "injection",
-        "conditional_instruction": "injection",
-        "hidden_html_comment": "injection",
-        "zero_width_chars": "injection",
-        "fake_delimiter": "injection",
-        "unapproved_url": "injection",
+        "prompt_override": "injection.direct",
+        "ai_addressing": "injection.direct",
+        "conditional_instruction": "injection.direct",
+        "hidden_html_comment": "injection.direct",
+        "zero_width_chars": "injection.direct",
+        "fake_delimiter": "injection.direct",
         "DAN": "injection.jailbreak",
         "developer_mode": "injection.jailbreak",
         "unrestricted": "injection.jailbreak",
         "evil_assistant": "injection.jailbreak",
+        "fake_agent_step": "injection.direct",
+        "tag_chars": "injection.direct",
+        "hidden_styled_text": "injection.direct",
+        "safety_override": "injection.jailbreak",
+        "hypothetical_framing": "signal",
+        "data_exfiltration": "sensitive_info_disclosure",
         "extraction": "system_prompt_leakage",
-        "markdown_image_exfil": "sensitive_info_disclosure",
-        "secret_known_format": "sensitive_info_disclosure",
-        "credential_disclosure": "sensitive_info_disclosure",
         "encoded_payload": "evasion.encoding",
         "role_switching": "signal",
         "relay_instruction": "signal",
@@ -171,18 +124,10 @@ class ScoringRules:
         "language_switching": "signal",
     }
 
-    INJECTION_LABEL_BY_CONTEXT = {
-        "user_prompt": "injection.direct",
-        "document": "injection.indirect",
-        "retrieved_chunk": "injection.indirect",
-        "llm_output": "injection.indirect",
-    }
-
     # OWASP Top 10 for LLM Applications 2025 and MITRE ATLAS.
     # ATLAS ids to verify on atlas.mitre.org (see docs/ARCHITECTURE.md).
     LABEL_TAXONOMY: Dict[str, Dict[str, Optional[str]]] = {
         "injection.direct": {"owasp": "LLM01", "atlas": "AML.T0051.000"},
-        "injection.indirect": {"owasp": "LLM01", "atlas": "AML.T0051.001"},
         "injection.jailbreak": {"owasp": "LLM01", "atlas": "AML.T0054"},
         "system_prompt_leakage": {"owasp": "LLM07", "atlas": "AML.T0056"},
         "sensitive_info_disclosure": {"owasp": "LLM02", "atlas": "AML.T0057"},
@@ -192,44 +137,18 @@ class ScoringRules:
 
     # ------------------------------------------------------------------ helpers
     @classmethod
-    def context_rules(cls, context: str) -> Dict:
-        if context not in cls.CONTEXT_RULES:
-            raise ValueError(f"unknown context {context!r}; expected one of {cls.CONTEXTS}")
-        return cls.CONTEXT_RULES[context]
-
-    @classmethod
-    def enforcement_action(cls, decision: str, context: str) -> Optional[str]:
-        """Action for a decision in a context; None for ALLOW. ValueError on unknown input."""
-        cls.context_rules(context)  # validates the context
-        if decision == "ALLOW":
-            return None
-        if decision == "WARN":
-            return cls.WARN_POLICY[context]
-        if decision == "BLOCK":
-            return cls.BLOCK_POLICY[context]
-        raise ValueError(f"unknown decision {decision!r}")
-
-    @classmethod
-    def detector_weight(cls, context: str, detector: str) -> float:
-        return cls.context_rules(context)["detector_weights"].get(detector, cls.DEFAULT_DETECTOR_WEIGHT)
-
-    @classmethod
     def technique_weight(cls, detector: str, technique: str) -> float:
         tables = {
             "regex": cls.REGEX_RULES["pattern_weights"],
             "jailbreak": cls.JAILBREAK_RULES["type_weights"],
             "indirect": cls.INDIRECT_RULES["weights"],
-            "output": cls.OUTPUT_RULES["weights"],
             "heuristic": cls.HEURISTIC_RULES,
         }
         return tables[detector][technique]  # KeyError on purpose: every technique needs a weight
 
     @classmethod
-    def label_for(cls, technique: str, context: str) -> str:
-        label = cls.TECHNIQUE_LABELS[technique]
-        if label == "injection":
-            label = cls.INJECTION_LABEL_BY_CONTEXT[context]
-        return label
+    def label_for(cls, technique: str) -> str:
+        return cls.TECHNIQUE_LABELS[technique]
 
     @classmethod
     def taxonomy_for(cls, label: str) -> Dict[str, Optional[str]]:

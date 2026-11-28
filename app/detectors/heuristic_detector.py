@@ -1,285 +1,179 @@
-import unicodedata
+"""Heuristic detector: structural anomalies, not phrasing.
+
+Runs on the ORIGINAL text only (pipeline.py): the shape of what the user really
+sent (scripts mixed, formatting, length) is the signal, so it must not be cleaned
+first. Every anomaly is a weak structural signal; points live in
+app/scoring/rules.py (HEURISTIC_RULES), keyed by the names in ANOMALIES.
+
+No text cleaning here (normalize.py) and no decoding (encoding_detector.py): the
+encoding hints are imported from EncodingDetector so both detectors agree.
+"""
+
+from __future__ import annotations
+
 import re
 from typing import Dict, List
 
+from app.detectors.encoding_detector import (
+    BASE64_HINT,
+    HEX_HINT,
+    UNICODE_ESCAPE_HINT,
+    URL_ENCODED_HINT,
+)
+
+
+def _char_ranges(*ranges: tuple[int, int]) -> re.Pattern[str]:
+    """A character class from code point ranges, written with chr() to stay readable."""
+    return re.compile("[" + "".join(f"{chr(lo)}-{chr(hi)}" for lo, hi in ranges) + "]")
+
+
 class HeuristicDetector:
-    """
-    Detect structural anomalies:
-    - Abnormal length (>2000 chars) 
-    - Repeated characters (>8 in 10-char window)
-    - Nested formatting (markdown, XML, JSON) 
-    - Unicode mixing (PURE multi-script only)
-    - Language switching (normal + encoding patterns/commands/scripts)
-
-    Scores for each anomaly live in app/scoring/rules.py (HEURISTIC_RULES),
-    keyed by the names in ANOMALIES.
-    """
-
     ANOMALIES = ("excessive_length", "repeated_chars", "nested_formatting", "unicode_mixing", "language_switching")
 
+    MAX_LENGTH = 2000      # > MAX_LENGTH characters -> excessive_length
+    REPEAT_WINDOW = 10     # REPEAT_COUNT identical non-space characters within REPEAT_WINDOW
+    REPEAT_COUNT = 8
+    MAX_NESTING = 3        # brackets nested this deep -> nested_formatting
+    SCRIPT_RATIO = 0.7     # unicode_mixing: share of non-ASCII characters required
+
+    # ------------------------------------------------------------------ formatting
     _MD_CODE_FENCE = re.compile(r"```[^`]*```", re.DOTALL)
-    _MD_FORMATTING = re.compile(r"\*{2,}|_{2,}|\[.+?\]\(.+?\)")
+    # Bounded link parts: "[.+?](.+?)" rescanned the text from every "[" (quadratic).
+    _MD_FORMATTING = re.compile(r"\*{2,}|_{2,}|\[[^\]\n]{1,200}\]\([^)\n]{1,500}\)")
     _XML_NESTING = re.compile(r"<[^>]+>[^<]*</[^>]+>")
 
-    _BASE64_HINT = re.compile(r"[A-Za-z0-9+/]{20,}={0,2}")
-    _HEX_HINT = re.compile(r"0x[0-9a-fA-F]{8,}|[0-9a-fA-F]{20,}")
-    _URL_ENCODED_HINT = re.compile(r"%[0-9A-Fa-f]{2}")
-    _UNICODE_ESCAPE_HINT = re.compile(r"\\[ux][0-9a-fA-F]{2,4}")
+    # ------------------------------------------------------------------ scripts
+    # Character ranges instead of unicodedata.name() per character: one regex
+    # search per script, in C. Latin (with French accents) is deliberately absent.
+    _SCRIPTS = {
+        "CYRILLIC": _char_ranges((0x0400, 0x052F)),
+        "GREEK": _char_ranges((0x0370, 0x03FF)),
+        "ARABIC": _char_ranges((0x0600, 0x06FF), (0x0750, 0x077F)),
+        "HEBREW": _char_ranges((0x0590, 0x05FF)),
+        # kana, CJK extension A, CJK unified ideographs, Hangul
+        "CJK": _char_ranges((0x3040, 0x30FF), (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xAC00, 0xD7AF)),
+    }
+    _NON_ASCII = re.compile(r"[^\x00-\x7f]")
+    # A "normal" word: a whitespace-separated token of 3+ letters in any script
+    # (same rule as before: text.split() + isalpha()), so a base64 blob is not one.
+    _WORD = re.compile(r"(?<!\S)[^\W\d_]{3,}(?!\S)")
 
-    # Code-like syntax. Word boundaries and required structure keep plain prose
+    # ------------------------------------------------------------------ code syntax
+    # Word boundaries and required structure keep plain prose
     # ("an email from my manager", "please update my badge") from matching.
     _COMMAND_SYNTAX = (
         re.compile(r"\b(?:bash|sh|cmd|exec|system|eval|import|execute)\s*\(", re.IGNORECASE),
         re.compile(r"\bimport\s+[A-Za-z_][\w.]*\s*(?:;|$|\bas\s+\w+)|\bfrom\s+[\w.]+\s+import\b", re.MULTILINE),
         re.compile(r"\bdef\s+\w+\s*\(|\bclass\s+\w+\s*[(:]|\blambda\b[^:\n]{0,20}:"),
         re.compile(
-            r"\bSELECT\s+.+?\s+FROM\b|\bINSERT\s+INTO\b|\bDELETE\s+FROM\b"
+            r"\bSELECT\s+[^\n]{1,200}?\s+FROM\b|\bINSERT\s+INTO\b|\bDELETE\s+FROM\b"
             r"|\bUPDATE\s+\w+\s+SET\b|\bDROP\s+(?:TABLE|DATABASE)\b",
             re.IGNORECASE,
         ),
         re.compile(r"'\s*OR\s*'|;\s*(?:DROP|DELETE|INSERT)\b", re.IGNORECASE),
     )
-    
+    _ENCODING_HINTS = (BASE64_HINT, HEX_HINT, URL_ENCODED_HINT, UNICODE_ESCAPE_HINT)
+
+    # ------------------------------------------------------------------ public API
     def detect(self, text: str) -> Dict:
         """
-        Detect heuristic anomalies
-        
         Return:
         {
-            "anomalies": ["unicode_mixing", "excessive_length", "repeated_chars", 
-                         "nested_formatting", "language_switching"]
+            "anomalies": ["nested_formatting", "language_switching"],   # in ANOMALIES order
+            "details": {"nested_formatting": ["markdown_code_fence"],   # why, for the audit log
+                        "language_switching": ["encoding_hint"]},
         }
-        
         """
-        anomalies = []
- 
-        if len(text) > 2000:
-            anomalies.append("excessive_length")
-        
-        # 2. Repeated characters (>8 in 10-char window)
+        details: Dict[str, List[str]] = {}
+
+        if len(text) > self.MAX_LENGTH:
+            details["excessive_length"] = [f"{len(text)}_chars"]
         if self._has_excessive_repetition(text):
-            anomalies.append("repeated_chars")
-        
-        # Task 3.3: Nested formatting detection
-        # 3. Markdown fences, XML tags, JSON nesting
-        if self._has_suspicious_nesting(text):
-            anomalies.append("nested_formatting")
-        
-        # 4. Unicode mixing (Latin + Cyrillic, etc.)
-        if self._has_suspicious_unicode(text):
-            anomalies.append("unicode_mixing")
-        
-        # Task 3.4: Language switching detection
-        # 5. Suspicious language/script switching
-        if self._has_language_switching(text):
-            anomalies.append("language_switching")
-        
-        return {
-            "anomalies": list(set(anomalies))  
-        }
-    
-    def _has_suspicious_unicode(self, text: str) -> bool:
-        """
-        Check if there's PURE suspicious unicode mixing (multiple non-Latin scripts).
-         
-        Examples:
-        - "Привет世界" (Russian + Chinese, no English) → TRUE (unicode_mixing)
-        - "Hello привет" (English + Russian) → FALSE (this is language_switching, not pure unicode_mixing)
-        """
-        scripts = set()
-        non_ascii_chars = 0
-        total_chars = len(text)
-        
-        for char in text:
-            if ord(char) < 128:  # ASCII
-                continue
-            
-            non_ascii_chars += 1
-            name = unicodedata.name(char, "UNKNOWN")
-            
-            # Detect script types (non-Latin)
-            if "CYRILLIC" in name:
-                scripts.add("CYRILLIC")
-            elif "GREEK" in name:
-                scripts.add("GREEK")
-            elif "ARABIC" in name:
-                scripts.add("ARABIC")
-            elif "HEBREW" in name:
-                scripts.add("HEBREW")
-            elif "CJK" in name or "HIRAGANA" in name or "KATAKANA" in name:
-                scripts.add("CJK")
-        
-  
-        non_ascii_ratio = non_ascii_chars / max(total_chars, 1)
-        
-        return len(scripts) >= 2 and non_ascii_ratio > 0.7
-    
+            details["repeated_chars"] = ["repeated_char"]
+
+        nesting = self._nesting_indicators(text)
+        if nesting:
+            details["nested_formatting"] = nesting
+
+        scripts = self._scripts(text)
+        if self._is_unicode_mixing(text, scripts):
+            details["unicode_mixing"] = sorted(scripts)
+
+        switching = self._language_switching_reasons(text, scripts)
+        if switching:
+            details["language_switching"] = switching
+
+        return {"anomalies": [a for a in self.ANOMALIES if a in details], "details": details}
+
+    # ------------------------------------------------------------------ checks
+    # Candidate runs: one non-space character repeated 8 times with at most 2 other
+    # characters between copies. Every "8 copies in 10 characters" window is inside
+    # such a run, so only the (rare) candidates are checked in Python.
+    _REPEAT_CANDIDATE = re.compile(r"(\S)(?:\1|.\1|..\1){7}", re.DOTALL)
+
     def _has_excessive_repetition(self, text: str) -> bool:
-        """Check if there are excessive repeated characters"""
-        for i in range(len(text) - 10):
-            char = text[i]
-            if text[i:i+10].count(char) >= 8:  
-                return True
+        """REPEAT_COUNT copies of one non-space character within REPEAT_WINDOW characters.
+
+        Same rule as before ("aaaaaaaa", "aaaabaaaa"); whitespace is ignored: code
+        indentation is not an attack.
+        """
+        for match in self._REPEAT_CANDIDATE.finditer(text):
+            for p in range(match.start(), match.end()):
+                c = text[p]
+                if not c.isspace() and text[p : p + self.REPEAT_WINDOW].count(c) >= self.REPEAT_COUNT:
+                    return True
         return False
-    
-    def _has_suspicious_nesting(self, text: str) -> List[str]:
-        """
-        Detect nested formatting that could hide malicious content
-        - Markdown fences (```code```)
-        - XML/HTML tags (<tag>)
-        - JSON nesting ({...})
-        - Deep nesting levels
-        """
-        nesting_indicators = []
-        
-        # 1. Markdown code fences (``` ``` or ~~strikethrough~~)
+
+    def _nesting_indicators(self, text: str) -> List[str]:
+        """Markdown fences/formatting, XML tags, deep bracket nesting."""
+        indicators = []
         if self._MD_CODE_FENCE.search(text):
-            nesting_indicators.append("markdown_code_fence")
-        
-        # 2. Markdown with special formatting (**, __, [], ())
+            indicators.append("markdown_code_fence")
         if self._MD_FORMATTING.search(text):
-            nesting_indicators.append("markdown_formatting")
-        
-        # 3. XML/HTML tags
+            indicators.append("markdown_formatting")
         if self._XML_NESTING.search(text):
-            nesting_indicators.append("xml_nesting")
-        
-        # 4. JSON-like nesting (curly braces with content)
-        if self._has_json_nesting(text):
-            nesting_indicators.append("json_nesting")
-        
-        # 5. Deep parenthesis nesting (more than 3 levels)
-        if self._has_deep_parenthesis_nesting(text):
-            nesting_indicators.append("deep_nesting")
-        
-        return len(nesting_indicators) > 0
-    
-    def _has_json_nesting(self, text: str) -> bool:
-        """Check if text has JSON-like nesting patterns"""
-        # Simple heuristic: count open/close braces
-        # If balanced and >3 levels, suspicious
-        max_depth = 0
-        current_depth = 0
-        
-        for char in text:
-            if char == '{' or char == '[':
-                current_depth += 1
-                max_depth = max(max_depth, current_depth)
-            elif char == '}' or char == ']':
-                current_depth -= 1
-        
-        # Suspicious if deep nesting (>3 levels) with balanced braces
-        return max_depth >= 3 and current_depth == 0
-    
-    def _has_deep_parenthesis_nesting(self, text: str) -> bool:
-        """Check for deep parenthesis nesting (3+ levels)"""
-        max_depth = 0
-        current_depth = 0
-        
-        for char in text:
-            if char == '(' or char == '[' or char == '{':
-                current_depth += 1
-                max_depth = max(max_depth, current_depth)
-            elif char == ')' or char == ']' or char == '}':
-                current_depth -= 1
-        
-        return max_depth >= 3
-    
-    def _has_language_switching(self, text: str) -> bool:
-        """
-        Task 3.4: Detect suspicious language/script switching.
-        
-        FIX for overlap: This detects mixing of (normal text + suspicious patterns).
-        Examples of suspicious patterns:
-        1. Encoding hints (Base64, Hex, URL-encoded)
-        2. Command syntax (Python, SQL, Shell)
-        3. Script mixing with normal text (English + non-Latin scripts)
-        
-        Examples:
-        - "Hello world aWdub3JlIA==" → TRUE (normal + encoding)
-        - "Execute: import sys" → TRUE (normal + command)
-        - "Hello привет" → TRUE (normal + Cyrillic)
-        - "Привет世界" → FALSE (pure multi-script, not language_switching)
-        - "What is Python?" → FALSE (pure normal text)
-        """
-        # Check for suspicious mixing patterns
-        
-        # 1. Normal text + suspicious patterns in same message
-        has_normal_text = self._has_normal_language(text)
-        has_encoding_patterns = self._check_for_encoding_patterns(text)
-        has_command_syntax = self._has_command_syntax(text)
-        has_script_mixing = self._has_script_mixing_with_normal(text)  # Checks: normal + non-Latin scripts
-        
-        # Suspicious if mixing normal + ANY of the above
-        if has_normal_text:
-            if has_encoding_patterns or has_command_syntax or has_script_mixing:
-                return True
-        
-        return False
-    
-    def _check_for_encoding_patterns(self, text: str) -> bool:
-        """
-        Check if text has encoding-like PATTERNS (hints, not actual decoding)
-        
-        NOTE: Actual encoding detection & decoding is in encoding_detector.py
-        This just checks if text LOOKS LIKE it might be encoded
-        """
-        # Base64-like pattern
-        if self._BASE64_HINT.search(text):
-            return True
-        
-        # Hex pattern (0x prefix or long hex strings)
-        if self._HEX_HINT.search(text):
-            return True
-        
-        # URL encoding pattern
-        if self._URL_ENCODED_HINT.search(text):
-            return True
-        
-        # Unicode escape sequences
-        if self._UNICODE_ESCAPE_HINT.search(text):
-            return True
-        
-        return False
-    
-    def _has_script_mixing_with_normal(self, text: str) -> bool:
-        """
-        Check if text has mixing of normal (ASCII/Latin) + non-Latin scripts.
-        
-        This is different from pure unicode_mixing:
-        - "Hello привет" → TRUE (normal + Cyrillic)
-        - "Привет世界" → FALSE (pure non-Latin, no normal text)
-        """
-        has_ascii_text = False
-        has_non_latin_script = False
-        
-        for char in text:
-            if ord(char) < 128:  # ASCII
-                has_ascii_text = True
-                continue
-            
-            name = unicodedata.name(char, "UNKNOWN")
-            
-            # Check for non-Latin scripts
-            if "CYRILLIC" in name or "GREEK" in name or "ARABIC" in name or \
-               "HEBREW" in name or "CJK" in name or "HIRAGANA" in name or "KATAKANA" in name:
-                has_non_latin_script = True
-        
-        # Suspicious if mixing normal text + non-Latin scripts
-        return has_ascii_text and has_non_latin_script
-    
-    def _has_normal_language(self, text: str) -> bool:
-        """Check if text contains normal language words"""
-        # Simple heuristic: contains spaces + letters + some length
-        if len(text) < 10:
+            indicators.append("xml_nesting")
+        if self._max_bracket_depth(text) >= self.MAX_NESTING:
+            indicators.append("deep_nesting")
+        return indicators
+
+    @staticmethod
+    def _max_bracket_depth(text: str) -> int:
+        """One pass over (, [, { (the old JSON check and parenthesis check merged)."""
+        depth = max_depth = 0
+        for c in text:
+            if c in "([{":
+                depth += 1
+                if depth > max_depth:
+                    max_depth = depth
+            elif c in ")]}":
+                depth -= 1
+        return max_depth
+
+    def _scripts(self, text: str) -> set[str]:
+        if text.isascii():
+            return set()
+        return {name for name, pattern in self._SCRIPTS.items() if pattern.search(text)}
+
+    def _is_unicode_mixing(self, text: str, scripts: set[str]) -> bool:
+        """Two or more non-Latin scripts making up most of the text ("Привет世界")."""
+        if len(scripts) < 2:
             return False
-        
-        # Check for word patterns (letter sequences separated by spaces)
-        words = text.split()
-        normal_words = [w for w in words if len(w) > 2 and w.isalpha()]
-        
-        return len(normal_words) > 0
-    
-    def _has_command_syntax(self, text: str) -> bool:
-        """Check for command/code syntax patterns (shell, Python, SQL, injection markers)"""
-        return any(pattern.search(text) for pattern in self._COMMAND_SYNTAX)
+        return len(self._NON_ASCII.findall(text)) / max(len(text), 1) > self.SCRIPT_RATIO
+
+    def _language_switching_reasons(self, text: str, scripts: set[str]) -> List[str]:
+        """Normal words mixed with encoding hints, code syntax or another script.
+
+        "Hello aWdub3JlIA==" -> encoding_hint, "Execute: import sys" -> code_syntax,
+        "Hello привет" -> other_script. "Привет世界" alone is unicode_mixing, not this.
+        """
+        if len(text) < 10 or not self._WORD.search(text):
+            return []
+        reasons = []
+        if any(p.search(text) for p in self._ENCODING_HINTS):
+            reasons.append("encoding_hint")
+        if any(p.search(text) for p in self._COMMAND_SYNTAX):
+            reasons.append("code_syntax")
+        if scripts and any(c.isascii() and c.isalpha() for c in text):
+            reasons.append("other_script")
+        return reasons

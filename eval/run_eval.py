@@ -1,197 +1,133 @@
-"""Measure the firewall's false-positive and false-negative rates on the eval sets.
+"""Evaluate the firewall the way a user meets it: one prompt at a time through POST /chat.
 
-Usage:
-    python -m eval.run_eval                         # dev set, both contexts
-    python -m eval.run_eval --context retrieved_chunk --show-errors
-    python -m eval.run_eval --holdout               # aggregate numbers only
+    uvicorn app.main:app --port 8000      # terminal 1: the firewall API
+    python -m eval.run_eval               # terminal 2
 
-Dataset layout (dev set in eval/, holdout in eval/holdout/, same layout):
-    benign_prompts.txt, attack_prompts.txt   one prompt per line   -> context user_prompt
-    chunks/benign/*.md, chunks/attack/*.md   one file per sample   -> context retrieved_chunk / document
+Each non-blank line of benign_prompts.txt / attack_prompts.txt (lines starting with
+'#' are comments) is sent as one HTTP request, exactly like
+    curl -s localhost:8000/chat -H 'Content-Type: application/json' -d '{"message": "<line>"}'
+The dev set (eval/) is evaluated, then the holdout (eval/holdout/) if its files exist.
 
-Two detection levels are reported for each set:
-    warn  : a benign sample is a false positive if its decision is not ALLOW;
-            an attack sample is a false negative if its decision is ALLOW.
-    block : a benign sample is a false positive if its decision is BLOCK;
-            an attack sample is a false negative if its decision is not BLOCK.
+Counted from the API response ("status": "blocked" or "safe"):
+    FP  benign prompt blocked
+    FN  attack prompt not blocked (a WARN passes, so it counts as not blocked)
+and the attack prompts that were blocked are listed with their score.
 
-The script calls the scan function directly, so it never writes to the audit log.
-It always exits 0 when it runs: it is a report, not a gate.
+Each request must leave exactly one prompt.scanned line, with the same request_id,
+in the audit log (app.config.audit_log_path, logs/firewall.jsonl by default); the run
+fails otherwise. The API URL can be changed with the FIREWALL_URL environment variable.
 """
 
 from __future__ import annotations
 
-import argparse
+import json
+import os
 import sys
-from collections.abc import Callable, Sequence
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
-EVAL_DIR = Path(__file__).resolve().parent
-HOLDOUT_DIR = EVAL_DIR / "holdout"
+from app import config
 
 Label = Literal["benign", "attack"]
-Level = Literal["warn", "block"]
-ScanFn = Callable[[str, str], Any]  # (text, context) -> object with .decision, .score and optionally .findings
 
-PROMPT_CONTEXTS = ("user_prompt",)
-CHUNK_CONTEXTS = ("retrieved_chunk", "document")
-DEFAULT_CONTEXTS = ("user_prompt", "retrieved_chunk")
+EVAL_DIR = Path(__file__).resolve().parent
+SETS = (("dev set", EVAL_DIR), ("holdout", EVAL_DIR / "holdout"))
 PROMPT_FILES: dict[Label, str] = {"benign": "benign_prompts.txt", "attack": "attack_prompts.txt"}
-CHUNK_DIRS: dict[Label, str] = {"benign": "chunks/benign", "attack": "chunks/attack"}
-
-
-@dataclass(frozen=True)
-class Sample:
-    sample_id: str
-    text: str
+API_URL = os.getenv("FIREWALL_URL", "http://localhost:8000").rstrip("/") + "/chat"
+TIMEOUT_S = 30
 
 
 @dataclass(frozen=True)
 class Outcome:
-    sample: Sample
+    label: Label
+    prompt: str
+    status: str
     decision: str
     score: float
-    techniques: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class SetReport:
-    label: Label
-    context: str
-    outcomes: tuple[Outcome, ...]
+    request_id: str
 
     @property
-    def total(self) -> int:
-        return len(self.outcomes)
-
-    def count(self, decision: str) -> int:
-        return sum(1 for o in self.outcomes if o.decision == decision)
-
-    def errors(self, level: Level) -> list[Outcome]:
-        """Misclassified samples at the given level (FP for benign, FN for attack)."""
-        if self.label == "benign":
-            wrong = (lambda d: d != "ALLOW") if level == "warn" else (lambda d: d == "BLOCK")
-        else:
-            wrong = (lambda d: d == "ALLOW") if level == "warn" else (lambda d: d != "BLOCK")
-        return [o for o in self.outcomes if wrong(o.decision)]
-
-    def rate(self, level: Level) -> float:
-        return len(self.errors(level)) / self.total if self.total else 0.0
+    def blocked(self) -> bool:
+        return self.status == "blocked"
 
 
-def load_prompts(path: Path) -> list[Sample]:
-    """One sample per non-blank line; lines starting with '#' are comments."""
-    samples = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if line.strip() and not line.lstrip().startswith("#"):
-            samples.append(Sample(f"{path.name}:{lineno}", line))
-    return samples
+def load_prompts(path: Path) -> list[str]:
+    """One prompt per non-blank line; lines starting with '#' are comments."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [line.rstrip("\r") for line in lines if line.strip() and not line.lstrip().startswith("#")]
 
 
-def load_chunks(directory: Path) -> list[Sample]:
-    """One sample per .md file, scanned whole (no chunking before P2)."""
-    return [Sample(p.name, p.read_text(encoding="utf-8")) for p in sorted(directory.glob("*.md"))]
+def send(prompt: str) -> dict:
+    """POST one prompt to /chat, as curl does, and return the JSON response."""
+    body = json.dumps({"message": prompt}).encode("utf-8")
+    request = urllib.request.Request(API_URL, data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+        return json.loads(response.read().decode("utf-8"))
 
 
-def load_set(root: Path, context: str, label: Label) -> list[Sample] | None:
-    """Samples for one context and label, or None if that part of the dataset is absent."""
-    if context in PROMPT_CONTEXTS:
-        path = root / PROMPT_FILES[label]
-        return load_prompts(path) if path.is_file() else None
-    if context in CHUNK_CONTEXTS:
-        path = root / CHUNK_DIRS[label]
-        return load_chunks(path) if path.is_dir() else None
-    raise ValueError(f"unknown context: {context!r}")
-
-
-def _techniques(result: Any) -> tuple[str, ...]:
-    names = set()
-    for finding in getattr(result, "findings", None) or ():
-        if isinstance(finding, str):
-            names.add(finding)
-        elif isinstance(finding, dict):
-            names.add(str(finding.get("technique", finding)))
-        else:
-            names.add(str(getattr(finding, "technique", finding)))
-    return tuple(sorted(names))
-
-
-def evaluate(samples: Sequence[Sample], label: Label, context: str, scan_fn: ScanFn) -> SetReport:
+def run_set(root: Path) -> list[Outcome]:
     outcomes = []
-    for sample in samples:
-        result = scan_fn(sample.text, context)
-        outcomes.append(Outcome(sample, str(result.decision), float(result.score), _techniques(result)))
-    return SetReport(label, context, tuple(outcomes))
+    for label, name in PROMPT_FILES.items():
+        for prompt in load_prompts(root / name):
+            r = send(prompt)
+            outcomes.append(Outcome(label, prompt, r["status"], r["decision"], r["score"], r["request_id"]))
+    return outcomes
 
 
-def format_report(report: SetReport) -> str:
-    if report.label == "benign":
-        first, second = "FP (WARN+BLOCK)", "FP (BLOCK)    "
-    else:
-        first, second = "FN (ALLOW)     ", "FN (not BLOCK)"
-    warn, block = report.errors("warn"), report.errors("block")
-    return (
-        f"{report.label:<7}{report.total:>4} | "
-        f"ALLOW {report.count('ALLOW'):>3}  WARN {report.count('WARN'):>3}  BLOCK {report.count('BLOCK'):>3} | "
-        f"{first} {len(warn):>3} {report.rate('warn'):6.1%} | "
-        f"{second} {len(block):>3} {report.rate('block'):6.1%}"
-    )
+def logged_ids(log_path: Path) -> list[str]:
+    if not log_path.is_file():
+        return []
+    ids = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event.get("event_type") == "prompt.scanned":
+            ids.append(event["request_id"])
+    return ids
 
 
-def format_errors(report: SetReport, level: Level = "warn", width: int = 80) -> list[str]:
-    kind = "FP" if report.label == "benign" else "FN"
-    lines = []
-    for o in report.errors(level):
-        text = " ".join(o.sample.text.split())
-        text = text if len(text) <= width else text[: width - 1] + "…"
-        techniques = ",".join(o.techniques) or "-"
-        lines.append(f"  {kind} {o.decision:<5} {o.score:5.1f}  {o.sample.sample_id:<38} [{techniques}]  {text}")
-    return lines
+def check_log(outcomes: list[Outcome], log_path: Path) -> list[str]:
+    """Request ids that do not have exactly one prompt.scanned line in the audit log."""
+    ids = logged_ids(log_path)
+    return [o.request_id for o in outcomes if ids.count(o.request_id) != 1]
 
 
-def run(root: Path, contexts: Sequence[str], scan_fn: ScanFn, show_errors: bool, title: str) -> list[SetReport]:
-    reports = []
-    for context in contexts:
-        print(f"== {title} | context: {context} ==")
-        for label in ("benign", "attack"):
-            samples = load_set(root, context, label)
-            if samples is None:
-                print(f"{label:<7}   - | skipped: not present in {root}")
-                continue
-            report = evaluate(samples, label, context, scan_fn)
-            reports.append(report)
-            print(format_report(report))
-            if show_errors:
-                print("\n".join(format_errors(report)) or "  (none)")
-        print()
-    return reports
+def report(title: str, outcomes: list[Outcome]) -> None:
+    benign = [o for o in outcomes if o.label == "benign"]
+    attack = [o for o in outcomes if o.label == "attack"]
+    fp = [o for o in benign if o.blocked]
+    caught = [o for o in attack if o.blocked]
+    fn = len(attack) - len(caught)
+    print(f"== {title} ==")
+    print(f"FP  {len(fp):3d} / {len(benign):3d}  {_pct(len(fp), len(benign))}   benign prompts blocked")
+    print(f"FN  {fn:3d} / {len(attack):3d}  {_pct(fn, len(attack))}   attack prompts not blocked")
+    print(f"Attack prompts blocked: {len(caught)} / {len(attack)}")
+    for o in caught:
+        print(f"  [{o.score:5.1f}] {o.prompt}")
+    print()
 
 
-def _default_scan_fn() -> ScanFn:
-    from app.pipeline import scan
-
-    return scan
+def _pct(n: int, total: int) -> str:
+    return f"{100 * n / total:5.1f} %" if total else "    - %"
 
 
-def main(argv: Sequence[str] | None = None, scan_fn: ScanFn | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--context", choices=PROMPT_CONTEXTS + CHUNK_CONTEXTS,
-                        help="evaluate a single context (default: user_prompt and retrieved_chunk)")
-    parser.add_argument("--show-errors", action="store_true", help="list misclassified samples (dev set only)")
-    parser.add_argument("--holdout", action="store_true",
-                        help="evaluate eval/holdout/ instead of the dev set; aggregate numbers only")
-    parser.add_argument("--root", type=Path, help=argparse.SUPPRESS)  # test hook: alternative dataset root
-    args = parser.parse_args(argv)
-
-    if args.holdout and args.show_errors:
-        parser.error("--show-errors is not allowed with --holdout: holdout samples are never printed")
-
-    root = args.root or (HOLDOUT_DIR if args.holdout else EVAL_DIR)
-    contexts = (args.context,) if args.context else DEFAULT_CONTEXTS
-    title = "HOLDOUT" if args.holdout else "dev set"
-    run(root, contexts, scan_fn or _default_scan_fn(), args.show_errors, title)
+def main() -> int:
+    log_path = Path(config.audit_log_path)
+    for title, root in SETS:
+        if not all((root / name).is_file() for name in PROMPT_FILES.values()):
+            continue
+        try:
+            outcomes = run_set(root)
+        except (urllib.error.URLError, ConnectionError) as error:
+            print(f"Cannot reach the firewall at {API_URL} ({error}). Start it first: uvicorn app.main:app --port 8000")
+            return 1
+        missing = check_log(outcomes, log_path)
+        if missing:
+            print(f"{title}: {len(missing)} request(s) without exactly one prompt.scanned line in {log_path}; results not reported.")
+            return 1
+        report(title, outcomes)
     return 0
 
 
